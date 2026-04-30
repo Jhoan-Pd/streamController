@@ -1,28 +1,32 @@
 /// app_constants.dart
 ///
 /// Defines all application-wide constants including update intervals,
-/// mock stock tickers with realistic base prices, and UI color codes.
-/// Centralising these values makes them easy to tune without touching
-/// business logic or UI code.
+/// mock stock tickers, UI colors, alert thresholds, and portfolio defaults.
 library;
 
 import 'package:flutter/material.dart';
 
 class AppConstants {
-  AppConstants._(); // prevent instantiation
+  AppConstants._();
 
-  // ── Update interval ───────────────────────────────────────────────
-  /// How often the simulated price feed emits new data.
+  // ── Update interval ───────────────────────────────────────────
   static const Duration updateInterval = Duration(seconds: 2);
+  static const List<int> speedOptions = [1, 2, 5, 10];
 
-  // ── Price simulation ──────────────────────────────────────────────
-  /// Maximum random price swing per tick (±2.5 %).
+  // ── Price simulation ──────────────────────────────────────────
   static const double maxDeltaPercent = 2.5;
-
-  /// Number of historical prices kept per stock for the mini chart.
   static const int priceHistoryLength = 10;
+  static const int candleHistoryLength = 15;
 
-  // ── Mock tickers & base prices ────────────────────────────────────
+  // ── Alert threshold ───────────────────────────────────────────
+  static const double alertThresholdPercent = 2.0;
+
+  // ── Market simulation ─────────────────────────────────────────
+  /// Set to true to always emit price updates regardless of market hours.
+  /// In production, set to false to respect market hours.
+  static const bool simulateAlways = true;
+
+  // ── Mock tickers & base prices ────────────────────────────────
   static const Map<String, Map<String, dynamic>> mockStocks = {
     'AAPL': {'companyName': 'Apple Inc.', 'basePrice': 182.50},
     'GOOGL': {'companyName': 'Alphabet Inc.', 'basePrice': 141.80},
@@ -31,7 +35,14 @@ class AppConstants {
     'AMZN': {'companyName': 'Amazon.com Inc.', 'basePrice': 185.90},
   };
 
-  // ── UI Colors ─────────────────────────────────────────────────────
+  // ── Default portfolio holdings ────────────────────────────────
+  static const List<Map<String, dynamic>> defaultHoldings = [
+    {'ticker': 'AAPL', 'shares': 10, 'avgBuyPrice': 170.00},
+    {'ticker': 'TSLA', 'shares': 5, 'avgBuyPrice': 230.00},
+    {'ticker': 'MSFT', 'shares': 8, 'avgBuyPrice': 400.00},
+  ];
+
+  // ── UI Colors ─────────────────────────────────────────────────
   static const Color gainColor = Color(0xFF4CAF50);
   static const Color lossColor = Color(0xFFF44336);
   static const Color darkBackground = Color(0xFF0D1117);
@@ -41,4 +52,6 @@ class AppConstants {
   static const Color textSecondary = Color(0xFF8B949E);
   static const Color accentBlue = Color(0xFF58A6FF);
   static const Color liveIndicator = Color(0xFF3FB950);
+  static const Color warningYellow = Color(0xFFD29922);
+  static const Color warningOrange = Color(0xFFDB6D28);
 }

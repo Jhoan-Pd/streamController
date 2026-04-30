@@ -1,0 +1,6 @@
+"WHERE" no se reconoce como un comando interno o externo,
+programa o archivo por lotes ejecutable.
+"WHERE" no se reconoce como un comando interno o externo,
+programa o archivo por lotes ejecutable.
+Error: PowerShell executable not found.                        
+       Either pwsh.exe or PowerShell.exe must be in your PATH. 

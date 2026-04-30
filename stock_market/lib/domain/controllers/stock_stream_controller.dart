@@ -1,106 +1,212 @@
 /// stock_stream_controller.dart
 ///
-/// THE HEART of the application.
-/// Owns a broadcast StreamController and a Timer.periodic that drives
-/// the simulated price feed. Exposes two derived streams:
-///   • stocksStream     — the full list of stocks
-///   • topGainerStream   — the single stock with the highest % gain
-///
-/// All business-logic transformations happen here; widgets only display.
+/// THE HEART — broadcast StreamController with Timer.periodic feed.
+/// Exposes derived streams: topGainer, watchlist, filtered (search+sort).
+/// Implements pause/resume, speed control, market status, sort, search,
+/// and stream health tracking.
 library;
 
 import 'dart:async';
 
 import '../../core/constants/app_constants.dart';
 import '../../data/models/stock_model.dart';
+import '../../data/models/watchlist_model.dart';
 import '../../data/services/stock_data_service.dart';
 
 /// THREAD MANAGEMENT NOTE:
-/// Flutter runs on a single main isolate (UI thread).
-/// StreamController operates on this same isolate by default.
-///
-/// For this project, price simulation is O(n) with n=5 stocks → SAFE.
-/// If this were a real WebSocket feed parsing thousands of tickers,
-/// we would use:
-///   final result = await compute(parseHeavyJson, rawData);
-/// or:
-///   final isolate = await Isolate.spawn(heavyTask, port.sendPort);
-///
-/// Rule: if a task takes >16 ms it risks dropping frames → use isolate.
-/// Here, generating 5 random doubles is well under 1 ms, so running on
-/// the main isolate is perfectly fine and avoids the overhead of
-/// serialising data between isolates.
+/// Price simulation is O(n) with n=5 stocks — well under 1 ms.
+/// Safe on the main isolate. For thousands of tickers, use compute().
+
+enum MarketStatus { preMarket, open, afterHours, closed }
+enum SortMode { byChange, byPrice, byName }
 
 class StockStreamController {
-  // ── Dependencies ────────────────────────────────────────────────
   final StockDataService _dataService = StockDataService();
 
-  // ── StreamController (BROADCAST — Rule 1) ──────────────────────
-  /// Broadcast because multiple widgets (StockCard, PriceChart,
-  /// MarketSummary) listen simultaneously. A single-subscription
-  /// stream would throw a "Bad state: Stream has already been
-  /// listened to" error in that scenario.
+  /// BROADCAST — multiple widgets listen simultaneously.
   final StreamController<List<StockModel>> _controller =
       StreamController<List<StockModel>>.broadcast();
+  final StreamController<WatchlistModel> _watchlistController =
+      StreamController<WatchlistModel>.broadcast();
+  final StreamController<MarketStatus> _marketStatusController =
+      StreamController<MarketStatus>.broadcast();
 
   Timer? _timer;
+  Timer? _marketStatusTimer;
+  bool _isPaused = false;
+  Duration _updateInterval = AppConstants.updateInterval;
+  WatchlistModel _watchlist = const WatchlistModel(tickers: {});
+  SortMode _sortMode = SortMode.byChange;
+  String _currentQuery = '';
+  List<StockModel> _lastStocks = [];
+
+  // ── Stream health tracking ─────────────────────────────────────
+  int _totalEventsEmitted = 0;
+  DateTime? _lastEventTime;
+  final List<Duration> _intervals = [];
+
+  int get totalEventsEmitted => _totalEventsEmitted;
+  DateTime? get lastEventTime => _lastEventTime;
+  Duration? get avgInterval => _intervals.isEmpty
+      ? null
+      : Duration(
+          milliseconds: _intervals.map((d) => d.inMilliseconds).reduce((a, b) => a + b) ~/
+              _intervals.length);
 
   // ── Public stream getters ──────────────────────────────────────
-
-  /// Stream of all stocks — consumed by the stock card list.
   Stream<List<StockModel>> get stocksStream => _controller.stream;
 
-  /// Derived stream (Rule 8): emits only the top gainer by using
-  /// the `.map()` transformer on the broadcast stream.
-  Stream<StockModel?> get topGainerStream {
-    return _controller.stream.map((stocks) {
-      if (stocks.isEmpty) return null;
-      return stocks.reduce(
-        (a, b) => a.changePercent >= b.changePercent ? a : b,
-      );
-    });
-  }
+  Stream<StockModel?> get topGainerStream => _controller.stream.map((stocks) {
+        if (stocks.isEmpty) return null;
+        return stocks.reduce(
+            (a, b) => a.changePercent >= b.changePercent ? a : b);
+      });
+
+  /// STREAM NOTE: Search uses .map() transformer on broadcast stream.
+  /// No debounce needed — filtering O(5) is instantaneous.
+  /// For real API search, add debounce via Stream.periodic + switchMap.
+  Stream<List<StockModel>> get filteredStocksStream =>
+      _controller.stream.map((stocks) {
+        var filtered = stocks;
+        if (_currentQuery.isNotEmpty) {
+          filtered = filtered
+              .where((s) =>
+                  s.ticker.toLowerCase().contains(_currentQuery) ||
+                  s.companyName.toLowerCase().contains(_currentQuery))
+              .toList();
+        }
+        return _sortStocks(filtered);
+      });
+
+  Stream<List<StockModel>> get watchlistStocksStream =>
+      _controller.stream.map((stocks) =>
+          stocks.where((s) => _watchlist.tickers.contains(s.ticker)).toList());
+
+  Stream<WatchlistModel> get watchlistStream => _watchlistController.stream;
+  Stream<MarketStatus> get marketStatusStream =>
+      _marketStatusController.stream;
+
+  bool get isPaused => _isPaused;
+  Duration get updateInterval => _updateInterval;
+  SortMode get sortMode => _sortMode;
 
   // ── Feed control ───────────────────────────────────────────────
-
-  /// Starts the simulated price feed using Timer.periodic (Rule 5).
-  /// This method is called from initState(), NEVER from build().
   void startFeed() {
-    // Emit the initial snapshot immediately so StreamBuilder's
-    // first frame shows data instead of a loading spinner.
     _emitTick();
-
-    _timer = Timer.periodic(AppConstants.updateInterval, (_) {
-      _emitTick();
-    });
+    _emitMarketStatus();
+    _timer?.cancel();
+    _timer = Timer.periodic(_updateInterval, (_) => _emitTick());
+    _marketStatusTimer?.cancel();
+    _marketStatusTimer =
+        Timer.periodic(const Duration(seconds: 30), (_) => _emitMarketStatus());
   }
 
-  /// Internal helper that generates a tick and pushes it into the
-  /// stream with proper error handling (Rule 4).
-  void _emitTick() {
-    try {
-      final stocks = _dataService.generateTick();
+  void pauseFeed() {
+    _isPaused = true;
+    _timer?.cancel();
+    _timer = null;
+  }
 
-      // Rule 2 — always check isClosed before adding.
-      if (!_controller.isClosed) {
-        _controller.add(stocks);
-      }
-    } catch (e, stackTrace) {
-      // Rule 4 — surface errors through the stream so the UI can
-      // react via snapshot.hasError in StreamBuilder.
-      if (!_controller.isClosed) {
-        _controller.addError(e, stackTrace);
-      }
+  void resumeFeed() {
+    if (_isPaused) {
+      _isPaused = false;
+      startFeed();
     }
   }
 
-  // ── Cleanup (Rule 3) ──────────────────────────────────────────
+  void changeUpdateInterval(int seconds) {
+    _updateInterval = Duration(seconds: seconds);
+    if (!_isPaused) {
+      _timer?.cancel();
+      _timer = Timer.periodic(_updateInterval, (_) => _emitTick());
+    }
+  }
 
-  /// MUST be called from the owning StatefulWidget's dispose().
-  /// Order matters: cancel the timer first to stop producing data,
-  /// then close the stream to release resources.
+  // ── Sort ───────────────────────────────────────────────────────
+  void setSortMode(SortMode mode) {
+    _sortMode = mode;
+    if (_lastStocks.isNotEmpty && !_controller.isClosed) {
+      _controller.add(_lastStocks);
+    }
+  }
+
+  List<StockModel> _sortStocks(List<StockModel> stocks) {
+    final sorted = List<StockModel>.from(stocks);
+    switch (_sortMode) {
+      case SortMode.byChange:
+        sorted.sort((a, b) => b.changePercent.compareTo(a.changePercent));
+      case SortMode.byPrice:
+        sorted.sort((a, b) => b.currentPrice.compareTo(a.currentPrice));
+      case SortMode.byName:
+        sorted.sort((a, b) => a.ticker.compareTo(b.ticker));
+    }
+    return sorted;
+  }
+
+  // ── Search ─────────────────────────────────────────────────────
+  void onSearchChanged(String query) {
+    _currentQuery = query.toLowerCase().trim();
+    if (_lastStocks.isNotEmpty && !_controller.isClosed) {
+      _controller.add(_lastStocks);
+    }
+  }
+
+  // ── Watchlist ──────────────────────────────────────────────────
+  void addToWatchlist(String ticker) {
+    _watchlist = _watchlist.addTicker(ticker);
+    if (!_watchlistController.isClosed) _watchlistController.add(_watchlist);
+  }
+
+  void removeFromWatchlist(String ticker) {
+    _watchlist = _watchlist.removeTicker(ticker);
+    if (!_watchlistController.isClosed) _watchlistController.add(_watchlist);
+  }
+
+  bool isInWatchlist(String ticker) => _watchlist.contains(ticker);
+
+  // ── Internal ───────────────────────────────────────────────────
+  void _emitTick() {
+    try {
+      final status = _getMarketStatus();
+      if (status == MarketStatus.closed && !AppConstants.simulateAlways) return;
+
+      final stocks = _dataService.generateTick();
+      _lastStocks = stocks;
+
+      // Health tracking
+      _totalEventsEmitted++;
+      final now = DateTime.now();
+      if (_lastEventTime != null) {
+        _intervals.add(now.difference(_lastEventTime!));
+        if (_intervals.length > 50) _intervals.removeAt(0);
+      }
+      _lastEventTime = now;
+
+      if (!_controller.isClosed) _controller.add(stocks);
+    } catch (e, st) {
+      if (!_controller.isClosed) _controller.addError(e, st);
+    }
+  }
+
+  void _emitMarketStatus() {
+    if (!_marketStatusController.isClosed) {
+      _marketStatusController.add(_getMarketStatus());
+    }
+  }
+
+  MarketStatus _getMarketStatus() {
+    final hour = DateTime.now().hour;
+    if (hour >= 9 && hour < 16) return MarketStatus.open;
+    if (hour >= 7 && hour < 9) return MarketStatus.preMarket;
+    if (hour >= 16 && hour < 20) return MarketStatus.afterHours;
+    return MarketStatus.closed;
+  }
+
   void dispose() {
-    _timer?.cancel(); // 1) stop producing
-    _controller.close(); // 2) release the stream
+    _timer?.cancel();
+    _marketStatusTimer?.cancel();
+    _controller.close();
+    _watchlistController.close();
+    _marketStatusController.close();
   }
 }
